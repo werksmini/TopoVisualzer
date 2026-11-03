@@ -101,7 +101,7 @@ input[type=range]:focus-visible{outline:1px dashed var(--ink);outline-offset:3px
 <div class="scale label" id="scale">CI 10 m · Index 50 m</div>
 
 <div class="bubble" id="bubble" data-off role="slider" aria-label="Tilt. Drag to tip the tray, tap to re-level."><i id="dot"></i></div>
-<div class="label" id="tiltlabel">Level</div>
+<div class="label" id="tiltlabel">Tilt</div>
 
 <div class="hint label" id="hint"><span>Press to raise · two fingers to lower<br>Tap ◯ to switch · hold ◯ for water</span></div>
 
@@ -280,7 +280,7 @@ function setWater(on){
 
 let holdT = 0, holdFired = false, holding = false;
 modeBtn.addEventListener("pointerdown", e => {
-  e.preventDefault(); askMotion(); holding = true; holdFired = false; modeBtn.classList.add("holding");
+  e.preventDefault(); holding = true; holdFired = false; modeBtn.classList.add("holding");
   holdT = setTimeout(() => { holdFired = true; modeBtn.classList.remove("holding"); setWater(!waterOn);
     try { navigator.vibrate && navigator.vibrate(12); } catch(_){} }, 550);
 });
@@ -293,17 +293,26 @@ modeBtn.addEventListener("click", e => { if (e.detail === 0) setMode(mode === "r
 modeBtn.addEventListener("contextmenu", e => e.preventDefault());
 
 // ---------- tilt ----------
-let motionLive = false, beta = 0, gamma = 0, nb = 0, ng = 0, manX = 0, manY = 0, gx = 0, gy = 0, asked = false;
-function onOri(e){ if (e.beta == null) return; motionLive = true; beta = e.beta; gamma = e.gamma;
-  $("tiltlabel").textContent = "Level"; }
+let motionLive = false, beta = 0, gamma = 0, nb = 0, ng = 0, manX = 0, manY = 0, gx = 0, gy = 0;
+function onOri(e){ if (e.beta == null) return;
+  if (!motionLive){ motionLive = true; nb = e.beta; ng = e.gamma; $("tiltlabel").textContent = "Level"; }
+  beta = e.beta; gamma = e.gamma; }
+// iOS only shows the motion prompt from a completed tap (touchend/click), not from touchstart/pointerdown.
+let motionState = "unknown"; // unknown | asking | granted | denied
 function askMotion(){
-  if (asked) return; asked = true;
+  if (motionState !== "unknown") return;
   try {
     if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function"){
-      DeviceOrientationEvent.requestPermission().then(s => { if (s === "granted") addEventListener("deviceorientation", onOri); }).catch(() => {});
-    } else addEventListener("deviceorientation", onOri);
-  } catch(_){}
+      motionState = "asking";
+      DeviceOrientationEvent.requestPermission().then(s => {
+        if (s === "granted"){ motionState = "granted"; addEventListener("deviceorientation", onOri); }
+        else { motionState = "denied"; $("tiltlabel").textContent = "Tilt off"; }
+      }).catch(() => { motionState = "unknown"; });
+    } else { motionState = "granted"; addEventListener("deviceorientation", onOri); }
+  } catch(_){ motionState = "unknown"; }
 }
+document.addEventListener("touchend", askMotion, { passive: true });
+document.addEventListener("click", askMotion);
 function calibrate(){ nb = beta; ng = gamma; manX = 0; manY = 0; }
 // bubble: drag to tip by hand, tap to re-level
 let bDrag = null;
@@ -329,7 +338,7 @@ addEventListener("keydown", e => {
 
 // ---------- sculpting ----------
 const pointers = new Map();
-cv.addEventListener("pointerdown", e => { e.preventDefault(); askMotion(); cv.setPointerCapture(e.pointerId);
+cv.addEventListener("pointerdown", e => { e.preventDefault(); cv.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); hint.classList.add("gone"); });
 cv.addEventListener("pointermove", e => { const p = pointers.get(e.pointerId); if (p){ p.x = e.clientX; p.y = e.clientY; } });
 const drop = e => pointers.delete(e.pointerId);
