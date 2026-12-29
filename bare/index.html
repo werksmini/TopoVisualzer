@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Contour">
+<title>Contour</title>
+<style>
+:root{--paper:#f1f2f0;--ink:#151617;--water:#6f7b83}
+@media (prefers-color-scheme: dark){:root{--paper:#0e0f10;--ink:#e8e9e8;--water:#8e9aa1}}
+html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;background:var(--paper)}
+body{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hint{position:fixed;left:0;right:0;bottom:calc(28px + env(safe-area-inset-bottom,0px));text-align:center;pointer-events:none;
+  font:10px/1.8 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--ink);opacity:.55;transition:opacity 1s}
+#hint.gone{opacity:0}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Topographic contour map"></canvas>
+<div id="hint">press to raise · two fingers to lower<br>double-tap for water · tilt to pour</div>
+<script>
+(() => {
+"use strict";
+const cv = document.getElementById("c");
+const gl = cv.getContext("webgl2", { antialias: false });
+if (!gl) { document.getElementById("hint").textContent = "needs WebGL 2"; return; }
+
+const VS = `#version 300 es
+in vec2 p; out vec2 v_uv;
+void main(){ v_uv = vec2(p.x*.5+.5, .5-p.y*.5); gl_Position = vec4(p,0.,1.); }`;
+const FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_t;
+uniform vec3 u_paper, u_ink, u_water;
+uniform float u_ci, u_wet, u_dpr;
+in vec2 v_uv; out vec4 o;
+void main(){
+  vec2 t = texture(u_t, v_uv).rg;
+  float h = t.r, w = max(t.g, 0.);
+  // terrain contours
+  float v = h / u_ci;
+  float fw = max(fwidth(v), 1e-5);
+  float d = abs(fract(v + .5) - .5) / fw;              // px to nearest contour
+  float idx = floor(v + .5);
+  bool major = mod(idx, 5.) < .5;
+  float lw = major ? 1.15*u_dpr : .5*u_dpr;
+  float a = (1. - smoothstep(lw - .5, lw + .6, d)) * (major ? .95 : .42);
+
+  // water
+  float wet = smoothstep(.0008, .003, w) * u_wet;
+  float depth = clamp(w / .18, 0., 1.);
+  vec3 col = mix(u_paper, u_water, wet * (.16 + .34*depth));
+  a *= mix(1., .32, wet);
+  // surface hatching: bends with the water surface so sloshing is visible
+  float s = h + w;
+  float per = 5.5 * u_dpr;
+  float hy = gl_FragCoord.y / per + s * 70.;
+  float hd = (.5 - abs(fract(hy) - .5)) * per;
+  float hatch = (1. - smoothstep(.3*u_dpr, .9*u_dpr, hd)) * wet * (.16 + .26*depth);
+  // shoreline
+  float g = fwidth(w);
+  float shore = (1. - smoothstep(.55*u_dpr, 1.5*u_dpr, abs(w - .002) / max(g, 1e-6))) * step(1e-5, g) * u_wet * .9;
+
+  col = mix(col, u_ink, max(a, max(hatch, shore)));
+  o = vec4(col, 1.);
+}`;
+function sh(t, s){ const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.bindAttribLocation(prog, 0, "p"); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+
+let dpr = 1, cw = 1, ch = 1;
+function resize(){ dpr = Math.min(devicePixelRatio || 1, 2.5); cw = innerWidth; ch = innerHeight;
+  cv.width = Math.round(cw*dpr); cv.height = Math.round(ch*dpr); gl.viewport(0, 0, cv.width, cv.height); }
+resize(); addEventListener("resize", resize);
+
+// terrain: a soft random heightfield
+const NX = 120, NY = Math.max(60, Math.min(320, Math.round(NX*ch/cw))), N = NX*NY;
+const H = new Float32Array(N), W = new Float32Array(N), S = new Float32Array(N);
+const FL = new Float32Array(N), FR = new Float32Array(N), FT = new Float32Array(N), FB = new Float32Array(N);
+const BUF = new Float32Array(N*2);
+const seed = (Math.random()*1e6) | 0;
+function hash(i, j){ let n = Math.imul(i,374761393) + Math.imul(j,668265263) + Math.imul(seed,1442695041);
+  n = Math.imul(n ^ (n>>>13), 1274126177); n ^= n>>>16; return (n>>>0)/4294967295; }
+function noise(x, y){ const i = Math.floor(x), j = Math.floor(y), fx = x-i, fy = y-j, u = fx*fx*(3-2*fx), v = fy*fy*(3-2*fy);
+  const a = hash(i,j), b = hash(i+1,j), c = hash(i,j+1), d = hash(i+1,j+1); return a + (b-a)*u + (c-a)*v + (a-b-c+d)*u*v; }
+{ let mn = 1e9, mx = -1e9;
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++){
+    let f = 2.6/NX, a = 1, s = 0; for (let o = 0; o < 5; o++){ s += a*noise(i*f+17.3, j*f+5.1); f *= 2.03; a *= .5; }
+    H[j*NX+i] = s; mn = Math.min(mn, s); mx = Math.max(mx, s); }
+  for (let k = 0; k < N; k++) H[k] = .06 + .86*(H[k]-mn)/(mx-mn); }
+
+const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, NX, NY, 0, gl.RG, gl.FLOAT, BUF);
+gl.uniform1i(U("u_t"), 0); gl.uniform1f(U("u_ci"), .025);
+function colors(){ const cs = getComputedStyle(document.documentElement);
+  const hex = v => { v = v.trim(); return [1,3,5].map(i => parseInt(v.slice(i,i+2),16)/255); };
+  gl.uniform3fv(U("u_paper"), hex(cs.getPropertyValue("--paper"))); gl.uniform3fv(U("u_ink"), hex(cs.getPropertyValue("--ink")));
+  gl.uniform3fv(U("u_water"), hex(cs.getPropertyValue("--water"))); }
+colors(); try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", colors); } catch(_){}
+
+// water: fills to halfway between lowest and highest ground, then follows tilt
+let waterOn = false, wet = 0, level = 0;
+function toggleWater(){
+  waterOn = !waterOn; if (!waterOn) return;
+  let a = 1e9, b = -1e9; for (let k = 0; k < N; k++){ a = Math.min(a, H[k]); b = Math.max(b, H[k]); }
+  level = (a + b)/2; for (let k = 0; k < N; k++){ W[k] = Math.max(0, level - H[k]); FL[k] = FR[k] = FT[k] = FB[k] = 0; }
+  nb = beta; ng = gamma;
+}
+const C = .22, D = .992;
+function simStep(tx, ty){
+  for (let j = 0, k = 0; j < NY; j++) for (let i = 0; i < NX; i++, k++) S[k] = H[k] + W[k] - tx*i - ty*j;
+  for (let j = 0, k = 0; j < NY; j++) for (let i = 0; i < NX; i++, k++){
+    const s = S[k];
+    let fl = i > 0 ? FL[k]*D + C*(s - S[k-1]) : 0; if (fl < 0) fl = 0;
+    let fr = i < NX-1 ? FR[k]*D + C*(s - S[k+1]) : 0; if (fr < 0) fr = 0;
+    let ft = j > 0 ? FT[k]*D + C*(s - S[k-NX]) : 0; if (ft < 0) ft = 0;
+    let fb = j < NY-1 ? FB[k]*D + C*(s - S[k+NX]) : 0; if (fb < 0) fb = 0;
+    const tot = fl + fr + ft + fb; if (tot > W[k]){ const q = W[k]/tot; fl *= q; fr *= q; ft *= q; fb *= q; }
+    FL[k] = fl; FR[k] = fr; FT[k] = ft; FB[k] = fb; }
+  for (let j = 0, k = 0; j < NY; j++) for (let i = 0; i < NX; i++, k++){
+    let w = W[k] - (FL[k] + FR[k] + FT[k] + FB[k]);
+    if (i > 0) w += FR[k-1]; if (i < NX-1) w += FL[k+1]; if (j > 0) w += FB[k-NX]; if (j < NY-1) w += FT[k+NX];
+    W[k] = w > 0 ? w : 0; }
+}
+
+// tilt (iOS asks for motion access on the first completed tap)
+let beta = 0, gamma = 0, nb = 0, ng = 0, live = false, asked = false, gx = 0, gy = 0;
+function onOri(e){ if (e.beta == null) return; if (!live){ live = true; nb = e.beta; ng = e.gamma; } beta = e.beta; gamma = e.gamma; }
+function askMotion(){ if (asked) return; asked = true;
+  try { if (DeviceOrientationEvent && DeviceOrientationEvent.requestPermission)
+    DeviceOrientationEvent.requestPermission().then(s => { if (s === "granted") addEventListener("deviceorientation", onOri); }).catch(() => { asked = false; });
+  else addEventListener("deviceorientation", onOri); } catch(_){ asked = false; } }
+document.addEventListener("touchend", askMotion, { passive: true }); document.addEventListener("click", askMotion);
+
+// touch: press to raise, two fingers lower, double-tap toggles water
+const ptrs = new Map(); let lastTap = 0, lastX = 0, lastY = 0;
+cv.addEventListener("pointerdown", e => { e.preventDefault(); cv.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: performance.now() });
+  document.getElementById("hint").classList.add("gone"); });
+cv.addEventListener("pointermove", e => { const p = ptrs.get(e.pointerId); if (p){ p.x = e.clientX; p.y = e.clientY; } });
+function up(e){ const p = ptrs.get(e.pointerId); ptrs.delete(e.pointerId); if (!p || e.type !== "pointerup") return;
+  const now = performance.now();
+  if (now - p.t0 < 220 && Math.hypot(p.x - p.x0, p.y - p.y0) < 12){
+    if (now - lastTap < 320 && Math.hypot(p.x - lastX, p.y - lastY) < 40){ toggleWater(); lastTap = 0; }
+    else { lastTap = now; lastX = p.x; lastY = p.y; } } }
+cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+document.addEventListener("gesturestart", e => e.preventDefault());
+addEventListener("keydown", e => { if (e.key === "w" || e.key === " ") toggleWater(); });
+
+function sculpt(){
+  if (!ptrs.size) return;
+  const sign = ptrs.size >= 2 ? -1 : 1, r = 7, amt = .005, inv = 1/(.5*r*r), R = Math.ceil(r*1.8);
+  for (const p of ptrs.values()){
+    if (performance.now() - p.t0 < 120) continue;          // a quick tap doesn't dent the map
+    const cx = p.x/cw*NX - .5, cy = p.y/ch*NY - .5;
+    for (let j = Math.max(0, Math.floor(cy-R)); j <= Math.min(NY-1, Math.ceil(cy+R)); j++)
+      for (let i = Math.max(0, Math.floor(cx-R)); i <= Math.min(NX-1, Math.ceil(cx+R)); i++){
+        const dx = i-cx, dy = j-cy, k = j*NX+i, h = H[k] + sign*amt*Math.exp(-(dx*dx+dy*dy)*inv);
+        H[k] = h < -.1 ? -.1 : h > 1.15 ? 1.15 : h; } }
+}
+
+const deg = Math.PI/180, K = .035;
+function frame(){
+  sculpt();
+  let tx = 0, ty = 0;
+  if (live){ tx = Math.sin(Math.max(-60, Math.min(60, gamma-ng))*deg); ty = Math.sin(Math.max(-60, Math.min(60, beta-nb))*deg); }
+  gx += (tx-gx)*.15; gy += (ty-gy)*.15;
+  if (waterOn) for (let n = 0; n < 4; n++) simStep(gx*K, gy*K);
+  wet += ((waterOn ? 1 : 0) - wet)*.08;
+  for (let k = 0, b = 0; k < N; k++, b += 2){ BUF[b] = H[k]; BUF[b+1] = W[k]; }
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, NX, NY, gl.RG, gl.FLOAT, BUF);
+  gl.uniform1f(U("u_wet"), wet); gl.uniform1f(U("u_dpr"), dpr);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

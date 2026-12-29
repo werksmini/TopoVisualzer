@@ -4,6 +4,8 @@ A minimalist topographic sand table for the phone. It boots to a black-and-white
 
 **Play:** https://werksmini.github.io/TopoVisualzer/ (open in Safari, tap once to allow motion access, then Share → Add to Home Screen for full-screen)
 
+**Bare version:** https://werksmini.github.io/TopoVisualzer/bare/ is just the map, with no sliders or buttons. Press to raise, two fingers to lower, double-tap to flood it halfway, tilt to pour.
+
 ## Controls
 - Press and hold the map to raise terrain; two fingers lower it
 - Tap the round button to switch raise/lower; hold it to turn water on or off
